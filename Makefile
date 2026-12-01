@@ -1,4 +1,4 @@
-.PHONY: default uv-sync clean-pyspark generate-pyspark check check-namespace test-all test test-only docformat docformat-only doclint doclint-only doctest doctest-only mypy mypy-only lint-only format update-baselines
+.PHONY: default uv-sync clean-pyspark generate-pyspark check check-namespace test-all test test-only docformat docformat-only doclint doclint-only doctest doctest-only mypy mypy-only lint-only format update-baselines changelog
 
 TESTMON ?= --testmon
 
@@ -124,3 +124,22 @@ format:
 
 update-baselines:
 	@uv run pytest --update-baselines -m baseline -q packages/
+
+# Fold changelog.d/ fragments into CHANGELOG.md -- the release-time step in
+# docs/versioning.md. Each package with fragments is built at the version in
+# its own pyproject.toml, which the bump commit set. PACKAGE=<dir under
+# packages/> restricts the build to that package. towncrier takes the version
+# from the command line (the shared config has none), and consumes the
+# fragments, so run it once per package per release; a second run writes a
+# second section. DATE defaults to today.
+changelog:
+	@found=; \
+	for d in packages/$(if $(PACKAGE),$(PACKAGE),*)/; do \
+		test -f "$$d/pyproject.toml" || { echo "ERROR: no package at $$d" >&2; exit 1; }; \
+		v=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' "$$d/pyproject.toml" | head -n 1); \
+		test -n "$$v" || { echo "ERROR: no version in $$d/pyproject.toml" >&2; exit 1; }; \
+		[ -n "$$(ls -A "$$d/changelog.d" 2>/dev/null | grep -vFx README.md)" ] || continue; \
+		found=1; \
+		uv run towncrier build --config pyproject.toml --dir "$$d" --version "$$v" --yes $(if $(DATE),--date $(DATE)) || exit 1; \
+	done; \
+	test -n "$$found" || { echo "ERROR: no package $(if $(PACKAGE),$(PACKAGE) ,)has changelog fragments" >&2; exit 1; }
