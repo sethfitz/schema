@@ -178,20 +178,34 @@ changes that package, whether or not it bumps the version.
 
 ### Cut a release
 
-1. Set the version in each released package's `pyproject.toml`, and raise the
-   floors its bump implies, then fold the fragments of every package into its
-   `CHANGELOG.md` from the repo root. `uv run --script scripts/infer_versions.py`
-   prints the version the fragments imply for each package:
+1. Write the bumps into each released package's `pyproject.toml`, then fold the
+   fragments of every package into its `CHANGELOG.md` from the repo root:
 
    ```bash
+   uv run --script scripts/infer_versions.py --apply
    uv lock
    make changelog [PACKAGE=<package>] [DATE=<yyyy-mm-dd>]
    ```
 
+   `--apply` writes the version the table infers for each bumped package and the
+   floors the cascade raises. It never lowers a version or a floor, so one raised
+   by hand stays.
+
+   `--apply` also leaves alone a version or floor line that a hand edit reset
+   after an automated commit set it, and the table's `Overrides` column names
+   it; the table shows the kept version and its dependents' floors follow it.
+   Automated commits are the ones with the trailer
+   `Versions-Inferred-By: scripts/infer_versions.py`; history is read since
+   the merge-base with `--base` (default: the nearer of `origin/main` and
+   `origin/vnext`, or `origin/$GITHUB_BASE_REF`). The base
+   ref and the history since the merge-base must be readable. A shallow clone
+   is deepened from `origin` until they are; `--apply` exits with an error
+   when it cannot be, and on a missing base in a complete clone.
+
    The target runs `uv run towncrier build --config pyproject.toml --dir
    packages/<package> --version <version> --yes` for each package with
-   fragments, at the version in that package's own `pyproject.toml`.
-   `PACKAGE` restricts the build to
+   fragments, at the version in that package's own `pyproject.toml`: the
+   version `scripts/infer_versions.py` wrote. `PACKAGE` restricts the build to
    one package under `packages/`. The
    version is passed explicitly because towncrier only discovers one from its
    [config file](https://towncrier.readthedocs.io/en/stable/configuration.html)
@@ -250,11 +264,11 @@ again on top. Keep the build in the last commit of the branch,
 
 2. Reconcile the version table. For each package, compare
    `git log <package>-v<last-released>..origin/main -- packages/<package>` with its
-   fragments. `uv run --script scripts/infer_versions.py --ref origin/main` prints
-   the bump the fragments imply for each package; set each version it lists, then
-   run `uv lock`. It also cascades each bump to every dependent, transitively, at
-   the highest class among a package's dependencies and its own fragments, so
-   raise each dependent's floor on a bumped dependency to the new version.
+   fragments. `uv run --script scripts/infer_versions.py --ref origin/main --apply`
+   writes the bump the fragments imply for each package, then run `uv lock`. It
+   also cascades each bump to every dependent,
+   transitively, at the highest class among a package's dependencies and its own
+   fragments, and writes the floors each package raises in its `pyproject.toml`.
    `overture-schema-pyspark` follows `overture-schema` although it does not
    declare it, because its wheel bundles code generated from the umbrella's
    models; it has no floor to raise. Floors raised for any other reason are not

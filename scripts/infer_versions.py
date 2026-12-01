@@ -18,12 +18,39 @@ infer the bump the highest-ranked fragment type calls for:
 A package with no fragments is not bumped. Everything is read from git objects
 at the ref, so the checkout's working tree and branch do not matter:
 
-    uv run --script scripts/infer_versions.py [--ref REF]
+    uv run --script scripts/infer_versions.py [--ref REF] [--apply]
+
+`--apply` also writes the table into the working tree's `pyproject.toml` files:
+each bumped package's version and each floor the cascade raises. A floor is the
+dependency's version as written, so one raised by hand past the table's version
+sets its dependents' floors. It never lowers a version or a floor, so one raised
+by hand on a release branch stays. Run `uv lock` afterward.
+
+`--apply` also leaves alone a line a hand edit reset. For each version or floor line
+it would write, it reads the branch's first-parent history since the merge-base with
+the base ref (`--base`; else `origin/$GITHUB_BASE_REF`; else whichever of
+`origin/main` and `origin/vnext` has the fewest commits the branch lacks,
+`origin/main` on a tie). If a commit whose trailer block has `Versions-Inferred-By:
+scripts/infer_versions.py` set the line and a later commit without it set the line to
+another value, the line is a hand override: `--apply` does not write it and the
+table's `Overrides` column names it. The table shows the kept version, and a
+dependent's floor on an overridden version is set to the kept version, so the floors
+stay satisfiable. The release workflow commits its `--apply` output with that trailer.
+Recognising automated commits by trailer means a hand edit equal to a computed value
+is not an override, and with no trailer in the history (a first or local run) every
+line is written. A line the write's pattern does not match is never an override. The
+base chosen is printed to stderr. The history between the base and the branch must be
+readable. A shallow clone is completed from `origin`: the base branch is fetched if
+absent, then history is deepened until the merge-base is reachable and no commit in
+the range is cut off. A shallow clone that cannot be (no `origin`, a branch it does
+not have, no base ref to infer) exits with an error, because truncated history reads
+as no overrides. So does a complete clone with a missing base ref, and so does
+running in GitHub Actions with no base ref to infer.
 
 A bump cascades to every dependent, transitively (OvertureMaps/schema-wg#441): a
-package that depends on a bumped package takes a bump of at least the same size,
-and raises its floor on it. Dependencies come from each package's
-`project.dependencies`, plus the edges in `UNDECLARED_DEPENDENCIES`. A floor
+package that depends on a bumped package takes a bump of at least the same size, and
+raises its floor on it; `--apply` writes those floors. Dependencies come from each
+package's `project.dependencies`, plus the edges in `UNDECLARED_DEPENDENCIES`. A floor
 raised for any other reason is not inferred; reconcile it by hand
 (`docs/versioning.md`, "Workspace dependency floors").
 """
@@ -31,11 +58,14 @@ raised for any other reason is not inferred; reconcile it by hand
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
+from pathlib import Path
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -53,6 +83,13 @@ _BUMP_BY_TYPE = {
 _BUMP_RANK = {"major": 3, "minor": 2, "patch": 1}
 _VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The package's own version: the first quoted `version` line, as `make changelog`
+# reads it. Tool tables further down have unquoted integer versions.
+_PROJECT_VERSION = re.compile(r'^version = "([^"]*)"$', re.MULTILINE)
+
+# Trailer on a commit that holds `--apply` output; see the module docstring.
+AUTOMATED_TRAILER = ("Versions-Inferred-By", "scripts/infer_versions.py")
+_BASE_CANDIDATES = ("origin/main", "origin/vnext")
 
 # Dependencies a package has without declaring them. `overture-schema-pyspark`
 # bundles PySpark validation code generated from the umbrella's models, so a
@@ -75,12 +112,20 @@ class PackageVersion:
     bump : str | None
         `major`, `minor`, `patch`, or None when there is nothing to release.
     version : str | None
-        The version after the bump, or None when not bumped.
+        The version `--apply` leaves: the inferred one, a higher one set by hand at
+        the ref, or the one a hand edit kept; None when there is nothing to release.
     fragments : dict[str, list[str]]
         Fragment names grouped by towncrier type.
     floors : list[str]
         Floors this package raises on its bumped, declared dependencies, as
         `<dependency>>=<version>`.
+    version_override : bool
+        Whether the branch reset the version line by hand after an automated
+        commit set it.
+    floor_overrides : list[str]
+        Dependencies whose floor line the branch reset by hand likewise.
+    inferred_version : str | None
+        The version the fragments and the cascade imply, before any hand edit.
     """
 
     package: str
@@ -89,6 +134,22 @@ class PackageVersion:
     version: str | None
     fragments: dict[str, list[str]] = field(default_factory=dict)
     floors: list[str] = field(default_factory=list)
+    version_override: bool = False
+    floor_overrides: list[str] = field(default_factory=list)
+    inferred_version: str | None = None
+
+    @property
+    def set_by_hand(self) -> bool:
+        """Whether `version` differs from the inferred version."""
+        return self.version != self.inferred_version
+
+    @property
+    def overrides(self) -> list[str]:
+        """The lines a hand edit overrides, for the table's `Overrides` column."""
+        return [
+            *(["version"] if self.version_override else []),
+            *(f"{d} floor" for d in self.floor_overrides),
+        ]
 
 
 def _git(*args: str) -> str:
@@ -150,10 +211,7 @@ def apply_bump(version: str, bump: str) -> str:
     str
         The raised version, with lower fields reset to zero.
     """
-    match = _VERSION.fullmatch(version)
-    if match is None:
-        raise ValueError(f"not a major.minor.patch version: {version!r}")
-    major, minor, patch = (int(g) for g in match.groups())
+    major, minor, patch = _version_key(version)
     if bump == "major":
         return f"{major + 1}.0.0"
     if bump == "minor":
@@ -161,7 +219,353 @@ def apply_bump(version: str, bump: str) -> str:
     return f"{major}.{minor}.{patch + 1}"
 
 
-def _last_tag(package: str, ref: str) -> str | None:
+def _version_key(version: str) -> tuple[int, ...]:
+    match = _VERSION.fullmatch(version)
+    if match is None:
+        raise ValueError(f"not a major.minor.patch version: {version!r}")
+    return tuple(int(g) for g in match.groups())
+
+
+def _raise_version(text: str, version: str) -> str:
+    match = _PROJECT_VERSION.search(text)
+    if match is None or _version_key(match.group(1)) >= _version_key(version):
+        return text
+    return text[: match.start(1)] + version + text[match.end(1) :]
+
+
+def _floor_pattern(dependency: str) -> re.Pattern[str]:
+    # `>=` right after the quoted name, so `overture-schema` never matches
+    # `overture-schema-cli`.
+    return re.compile(rf'"{re.escape(dependency)}>=(\d+\.\d+\.\d+)(?=[",])')
+
+
+def _raise_floor(
+    text: str, dependency: str, version: str, *, exact: bool = False
+) -> str:
+    """Raise every floor on `dependency` to `version`, or set it when `exact`."""
+    pattern = _floor_pattern(dependency)
+
+    def raise_one(match: re.Match[str]) -> str:
+        floor = version if exact else max(match.group(1), version, key=_version_key)
+        return f'"{dependency}>={floor}'
+
+    return pattern.sub(raise_one, text)
+
+
+def write_versions(rows: list[PackageVersion], root: Path) -> None:
+    """Write each row's version and floors into its `pyproject.toml`.
+
+    Versions go first. Each floor is then the dependency's version as written,
+    so a dependency raised by hand past the table's version sets the floor. A
+    version or floor the row marks as a hand override is not written, and a
+    floor on a dependency whose version is overridden is set to that version
+    even when it lowers the floor, since nothing else satisfies it.
+
+    Parameters
+    ----------
+    rows : list[PackageVersion]
+        Rows from `collect`.
+    root : Path
+        Repository root holding `packages/`.
+    """
+
+    def manifest(package: str) -> Path:
+        return root / "packages" / package / "pyproject.toml"
+
+    by_package = {row.package: row for row in rows}
+
+    for row in rows:
+        if row.version and not row.version_override:
+            path = manifest(row.package)
+            path.write_text(_raise_version(path.read_text(), row.version))
+    for row in rows:
+        if not row.floors:
+            continue
+        path = manifest(row.package)
+        text = path.read_text()
+        for floor in row.floors:
+            dependency, version = floor.split(">=")
+            if dependency in row.floor_overrides:
+                continue
+            written = _PROJECT_VERSION.search(manifest(dependency).read_text())
+            text = _raise_floor(
+                text,
+                dependency,
+                written[1] if written else version,
+                exact=by_package[dependency].version_override,
+            )
+        path.write_text(text)
+
+
+def infer_base(ref: str) -> str | None:
+    """Choose the base ref the branch's override history is read against.
+
+    Parameters
+    ----------
+    ref : str
+        The ref whose history is read.
+
+    Returns
+    -------
+    str | None
+        `origin/$GITHUB_BASE_REF` when that is set; else the nearer of
+        `origin/main` and `origin/vnext` (fewest commits `ref` has that it
+        lacks; `origin/main` on a tie); None when neither exists.
+    """
+    base_ref = os.environ.get("GITHUB_BASE_REF")
+    candidates = [f"origin/{base_ref}"] if base_ref else []
+    candidates += _BASE_CANDIDATES
+    if _is_shallow():
+        for candidate in candidates:
+            _ensure_ref(candidate)
+    existing = [c for c in candidates if _rev_exists(c)]
+    if base_ref:
+        return candidates[0]
+    for candidate in existing:
+        _deepen_until_connected(candidate, ref)
+    ahead = {c: int(_git("rev-list", "--count", f"{c}..{ref}")) for c in existing}
+    return min(ahead, key=ahead.__getitem__, default=None)
+
+
+def _rev_exists(rev: str) -> bool:
+    return (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def _history_error(detail: str) -> SystemExit:
+    return SystemExit(
+        f"infer_versions: {detail}; the override history needs the base ref and "
+        "the history between it and the branch (fetch it, or check out with "
+        "fetch-depth: 0)"
+    )
+
+
+def _is_shallow() -> bool:
+    return _git("rev-parse", "--is-shallow-repository").strip() == "true"
+
+
+def _shallow_commits() -> set[str]:
+    path = Path(_git("rev-parse", "--git-path", "shallow").strip())
+    return set(path.read_text().split()) if path.exists() else set()
+
+
+def _fetch(options: list[str], refspecs: list[str]) -> bool:
+    """Fetch `refspecs` from `origin`; False when the remote or a ref is unavailable."""
+    return (
+        subprocess.run(
+            ["git", "fetch", "--quiet", *options, "origin", *refspecs],
+            capture_output=True,
+        ).returncode
+        == 0
+    )
+
+
+def _ensure_ref(rev: str) -> None:
+    """Fetch `origin/<branch>` when `rev` names it and it is absent.
+
+    A shallow clone gets one commit; `_deepen_until_connected` adds history. A
+    failed fetch leaves the ref absent, which callers report.
+    """
+    branch = rev.removeprefix("origin/")
+    if rev != branch and not _rev_exists(rev):
+        _fetch(
+            ["--depth=1"] if _is_shallow() else [],
+            [f"+refs/heads/{branch}:refs/remotes/{rev}"],
+        )
+
+
+_FIRST_DEEPENING = 32
+
+
+def _deepen_until(
+    ref: str, ready: Callable[[], bool], what: str, base: str | None = None
+) -> None:
+    """Fetch history from `origin` until `ready()` holds or the clone is complete.
+
+    A complete clone returns at once, so every shallow-clone path is a no-op
+    elsewhere. Each round fetches `ref` and `base`'s branch deeper than the
+    last, quadrupling the step. A shallow clone that cannot be deepened (no
+    `origin`, a ref `origin` lacks, no new commits) exits with an error: reading
+    its truncated history would report no overrides, or no release tag, where
+    one may exist.
+
+    Parameters
+    ----------
+    ref : str
+        The ref whose history is deepened.
+    ready : Callable[[], bool]
+        True once the history the caller reads is present.
+    what : str
+        What the caller needs, for the error message.
+    base : str | None
+        A second ref to deepen, when it is `origin/<branch>`.
+    """
+    depth = _FIRST_DEEPENING
+    while _is_shallow() and not ready():
+        wants = [_git("rev-parse", f"{ref}^{{commit}}").strip()]
+        if base and base.startswith("origin/"):
+            branch = base.removeprefix("origin/")
+            wants.append(f"+refs/heads/{branch}:refs/remotes/{base}")
+        before = _shallow_commits()
+        if (
+            not _fetch([f"--deepen={depth}", "--tags"], wants)
+            or before == _shallow_commits()
+        ):
+            raise _history_error(f"this is a shallow clone and {what} is not in it")
+        depth *= 4
+
+
+def _merge_base(base: str, ref: str) -> str | None:
+    merged = subprocess.run(
+        ["git", "merge-base", base, ref], capture_output=True, text=True
+    )
+    return merged.stdout.strip() if merged.returncode == 0 else None
+
+
+def _range_is_readable(base: str, ref: str) -> bool:
+    """True when `base` and `ref` have a reachable merge-base and no commit
+    between them is a shallow boundary (its cut-off parent reads as a commit
+    that changed everything)."""
+    start = _merge_base(base, ref)
+    if start is None:
+        return False
+    return not _shallow_commits() & set(_git("rev-list", f"{start}..{ref}").split())
+
+
+def _deepen_until_connected(base: str, ref: str) -> str | None:
+    """Return the merge-base of `base` and `ref` once `base..ref` is readable.
+
+    None when the two share no history.
+    """
+    _deepen_until(
+        ref,
+        lambda: _range_is_readable(base, ref),
+        f"the history between {base} and {ref}",
+        base,
+    )
+    return _merge_base(base, ref)
+
+
+class BranchHistory:
+    """The first-parent commits on a ref since its merge-base with a base ref.
+
+    `start` is the merge-base commit; `automated` is the set of commits in
+    `start..ref` whose trailer block has `AUTOMATED_TRAILER`. A shallow clone is
+    deepened from `origin` until the range is readable.
+
+    Parameters
+    ----------
+    base : str
+        The base ref (`main` or `vnext`).
+    ref : str
+        The branch ref.
+    """
+
+    def __init__(self, base: str, ref: str) -> None:
+        _ensure_ref(base)
+        if not _rev_exists(base):
+            raise _history_error(f"base ref {base} does not exist")
+        start = _deepen_until_connected(base, ref)
+        if start is None:
+            raise _history_error(f"{base} and {ref} have no merge-base")
+        self.ref = ref
+        self.start = start
+        key, value = AUTOMATED_TRAILER
+        log = _git(
+            "log",
+            f"--format=%x01%H%x02%(trailers:key={key},valueonly,separator=%x03)",
+            f"{self.start}..{ref}",
+        )
+        self.automated = {
+            entry.split("\x02")[0]
+            for entry in log.split("\x01")[1:]
+            if value in entry.split("\x02")[1].strip().split("\x03")
+        }
+
+    def override(self, path: str, value_of: Callable[[str], str | None]) -> str | None:
+        """Return a line's kept value when a hand edit reset it, else None.
+
+        Each commit is compared with its own first parent, so a merged side
+        branch that never touched the line does not read as a reset.
+
+        Parameters
+        ----------
+        path : str
+            Repository path of the file holding the line.
+        value_of : Callable[[str], str | None]
+            Reads the line's value from the file's text; None when the line
+            is absent or no longer matches the write's pattern.
+
+        Returns
+        -------
+        str | None
+            The line's value at the ref when, after the last automated commit
+            that changed it, a commit without the trailer changed it to
+            another value; None otherwise, and when the line has no value.
+        """
+        commits = _git(
+            "log",
+            "--reverse",
+            "--first-parent",
+            "--format=%H",
+            f"{self.start}..{self.ref}",
+            "--",
+            path,
+        ).split()
+        automated_value = None
+        overridden = False
+        current = None
+        for commit in commits:
+            current = self._value(commit, path, value_of)
+            if current == self._value(f"{commit}^", path, value_of):
+                continue
+            if commit in self.automated:
+                automated_value, overridden = current, False
+            elif automated_value is not None:
+                overridden = current != automated_value
+        return current if overridden and current is not None else None
+
+    @staticmethod
+    def _value(
+        commit: str, path: str, value_of: Callable[[str], str | None]
+    ) -> str | None:
+        shown = subprocess.run(
+            ["git", "show", f"{commit}:{path}"], capture_output=True, text=True
+        )
+        return value_of(shown.stdout) if shown.returncode == 0 else None
+
+
+def _version_of(text: str) -> str | None:
+    return m[1] if (m := _PROJECT_VERSION.search(text)) else None
+
+
+def _floors_of(dependency: str) -> Callable[[str], str | None]:
+    """Read every floor on `dependency`, the occurrences the write rewrites."""
+    pattern = _floor_pattern(dependency)
+    return lambda text: ",".join(pattern.findall(text)) or None
+
+
+def _mark_overrides(rows: list[PackageVersion], history: BranchHistory) -> None:
+    """Set each row's override fields from the branch history, in place.
+
+    An overridden version replaces the row's version with the kept one.
+    """
+    for row in rows:
+        path = f"packages/{row.package}/pyproject.toml"
+        if row.version and (kept := history.override(path, _version_of)):
+            row.version_override, row.version = True, kept
+        for floor in row.floors:
+            dependency = floor.split(">=")[0]
+            if history.override(path, _floors_of(dependency)):
+                row.floor_overrides.append(dependency)
+
+
+def _describe(package: str, ref: str) -> str | None:
     result = subprocess.run(
         [
             "git",
@@ -176,6 +580,20 @@ def _last_tag(package: str, ref: str) -> str | None:
         text=True,
     )
     return result.stdout.strip() or None
+
+
+def _last_tag(package: str, ref: str) -> str | None:
+    """The package's latest release tag reachable from `ref`; None when it has none.
+
+    A shallow clone is deepened until a tag is reachable or the history is
+    complete, since a package with no reachable tag reads as unreleased.
+    """
+    _deepen_until(
+        ref,
+        lambda: _describe(package, ref) is not None,
+        f"{package}'s last release tag",
+    )
+    return _describe(package, ref)
 
 
 def _declared_dependencies(package: str, ref: str) -> list[str]:
@@ -227,13 +645,16 @@ def _cascade(rows: list[PackageVersion], ref: str) -> None:
             row.version = apply_bump(current, row.bump)
 
 
-def collect(ref: str) -> list[PackageVersion]:
+def collect(ref: str, base: str | None = None) -> list[PackageVersion]:
     """Build the version table for every package at `ref`.
 
     Parameters
     ----------
     ref : str
         Any git revision.
+    base : str | None
+        Base ref (`main` or `vnext`). When given, a version or floor line a
+        hand edit reset since an automated commit set it is marked on its row.
 
     Returns
     -------
@@ -258,7 +679,61 @@ def collect(ref: str) -> list[PackageVersion]:
             version = apply_bump(tag.removeprefix(f"{package}-v"), bump)
         rows.append(PackageVersion(package, tag, bump, version, fragments))
     _cascade(rows, ref)
+    for row in rows:
+        row.inferred_version = row.version
+    if base:
+        _mark_overrides(rows, BranchHistory(base, ref))
+    _take_hand_raised_versions(rows, ref)
+    _follow_shown_versions(rows)
     return rows
+
+
+def _take_hand_raised_versions(rows: list[PackageVersion], ref: str) -> None:
+    """Show a version raised by hand at `ref` past the inferred one, in place.
+
+    `--apply` never lowers a version, so such a version is the one it leaves.
+    """
+    for row in rows:
+        if row.version_override or not row.last_tag:
+            continue
+        result = subprocess.run(
+            ["git", "show", f"{ref}:packages/{row.package}/pyproject.toml"],
+            capture_output=True,
+            text=True,
+        )
+        written = _version_of(result.stdout) if result.returncode == 0 else None
+        floor = row.version or row.last_tag.removeprefix(f"{row.package}-v")
+        if written and _version_key(written) > _version_key(floor):
+            row.version = written
+
+
+def _follow_shown_versions(rows: list[PackageVersion]) -> None:
+    """Set each floor to its dependency's shown version, in place.
+
+    `write_versions` sets a floor from the version written into the dependency's
+    `pyproject.toml`, so the table's floors follow a version set by hand too.
+    """
+    shown = {r.package: r.version for r in rows if r.version and r.set_by_hand}
+    for row in rows:
+        row.floors = [
+            f"{d}>={shown.get(d, v)}" for d, v in (f.split(">=") for f in row.floors)
+        ]
+
+
+HAND_FOOTNOTE = (
+    "[^hand]: Set by hand on this branch: `Bump` is what the changelog fragments"
+    " imply. `--apply` keeps a version raised by hand and leaves alone one a hand"
+    " edit reset (named in `Overrides`)."
+)
+
+
+def _version_cell(row: PackageVersion) -> str:
+    """Return `<released> → <next>`, the released version alone, or `-` untagged."""
+    released = row.last_tag.removeprefix(f"{row.package}-v") if row.last_tag else None
+    mark = "[^hand]" if row.version and row.set_by_hand else ""
+    if released and row.version and row.version != released:
+        return f"{released} → {row.version}{mark}"
+    return (released or row.version or "-") + mark
 
 
 def _changes_cell(row: PackageVersion) -> str:
@@ -280,14 +755,6 @@ def _changes_cell(row: PackageVersion) -> str:
     return " ".join(parts)
 
 
-def _version_cell(row: PackageVersion) -> str:
-    """Return `<released> → <next>`, the released version alone, or `-` untagged."""
-    released = row.last_tag.removeprefix(f"{row.package}-v") if row.last_tag else None
-    if released and row.version and row.version != released:
-        return f"{released} → {row.version}"
-    return released or row.version or "-"
-
-
 def render(rows: list[PackageVersion]) -> str:
     """Render the rows as a Markdown table.
 
@@ -299,12 +766,20 @@ def render(rows: list[PackageVersion]) -> str:
     Returns
     -------
     str
-        The table, ending in a newline. The `Version` column reads
-        `2.0.0 → 2.0.1`, or the released version alone when it does not change;
-        `Changes` lists each fragment's issue or PR number by type, which GitHub
-        links.
+        The table, ending in a newline, and the `[^hand]` footnote when a row
+        needs it. The floors are not listed: `--apply` writes them, and its diff
+        shows each one. The `Version` column reads `2.0.0 → 2.0.1`, or the
+        released version alone when it does not change; `Changes` lists each
+        fragment's issue or PR number by type, which GitHub links. An `Overrides`
+        column names the lines a hand edit overrides, and appears when any row has
+        one.
     """
-    lines = ["| Package | Bump | Version | Changes |", "|---|---|---|---|"]
+    overrides = any(row.overrides for row in rows)
+    lines = [
+        "| Package | Bump | Version | Changes |"
+        + (" Overrides |" if overrides else ""),
+        "|---|---|---|---|" + ("---|" if overrides else ""),
+    ]
     for row in rows:
         cells = [
             f"`{row.package}`",
@@ -312,7 +787,11 @@ def render(rows: list[PackageVersion]) -> str:
             _version_cell(row),
             _changes_cell(row) or "-",
         ]
+        if overrides:
+            cells.append(", ".join(row.overrides) or "-")
         lines.append("| " + " | ".join(cells) + " |")
+    if any(row.version and row.set_by_hand for row in rows):
+        lines += ["", HAND_FOOTNOTE]
     return "\n".join(lines) + "\n"
 
 
@@ -331,8 +810,29 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--ref", default="HEAD", help="git revision to read")
+    parser.add_argument(
+        "--base",
+        help="base ref (main or vnext) whose merge-base starts the override "
+        "history; default: inferred",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="write the versions and floors into the working tree's pyproject.toml files",
+    )
     args = parser.parse_args(argv)
-    sys.stdout.write(render(collect(args.ref)))
+    base = args.base or infer_base(args.ref)
+    if base is None and (os.environ.get("GITHUB_ACTIONS") or _is_shallow()):
+        raise _history_error("no base ref (origin/main, origin/vnext) to read")
+    sys.stderr.write(
+        f"base: {base} ({'given' if args.base else 'inferred'})\n"
+        if base
+        else "base: none; no override history read\n"
+    )
+    rows = collect(args.ref, base)
+    sys.stdout.write(render(rows))
+    if args.apply:
+        write_versions(rows, Path(_git("rev-parse", "--show-toplevel").strip()))
     return 0
 
 
