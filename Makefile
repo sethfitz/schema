@@ -127,13 +127,13 @@ update-baselines:
 
 # Fold changelog.d/ fragments into CHANGELOG.md -- the release-time step in
 # docs/versioning.md. Each package with fragments is built at the version in
-# its own pyproject.toml, which the bump commit set. PACKAGE=<dir under
-# packages/> restricts the build to that package. towncrier takes the version
-# from the command line (the shared config has none), and consumes the
-# fragments, so run it once per package per release; a second run writes a
-# second section. DATE defaults to today. Each fragment's paragraphs are
-# joined onto one line first, so a wrapped fragment and an unwrapped one
-# render alike in the release notes.
+# its own pyproject.toml, which is the version scripts/infer_versions.py
+# inferred and the bump commit set. PACKAGE=<dir under packages/> restricts
+# the build to that package. towncrier takes the version from the command line
+# (the shared config has none), and consumes the fragments, so run it once per
+# package per release; a second run writes a second section. DATE defaults to
+# today. Each fragment's paragraphs are joined onto one line first, so a
+# wrapped fragment and an unwrapped one render alike in the release notes.
 changelog:
 	@found=; \
 	for d in packages/$(if $(PACKAGE),$(PACKAGE),*)/; do \
