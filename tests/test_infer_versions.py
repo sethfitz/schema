@@ -288,9 +288,7 @@ def test_a_dependency_that_is_not_bumped_leaves_its_dependents_alone(
     assert {p for p, r in _collect().items() if r.bump} == {"overture-schema-pyspark"}
 
 
-def test_the_table_passes_the_major_cascade_check(
-    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_the_table_passes_the_major_cascade_check(workspace: Workspace) -> None:
     """Applying the table's versions and floors satisfies the CI major-cascade gate."""
     workspace(["overture-schema-system/changelog.d/1.breaking.md"])
     rows = _collect()
@@ -309,8 +307,6 @@ def test_the_table_passes_the_major_cascade_check(
             }
         return result
 
-    if sys.version_info < (3, 11):  # the gate imports tomllib; tomli is its stand-in
-        monkeypatch.setitem(sys.modules, "tomllib", importlib.import_module("tomli"))
     spec = importlib.util.spec_from_file_location(
         "package_versions",
         _SCRIPT.parent.parent

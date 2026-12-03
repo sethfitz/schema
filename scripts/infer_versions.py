@@ -62,15 +62,11 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from pathlib import Path
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # the workspace still tests on 3.10; pytest depends on tomli there
-    import tomli as tomllib
 
 # Fragment type -> bump, ordered from the largest bump down.
 _BUMP_BY_TYPE = {
