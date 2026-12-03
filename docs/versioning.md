@@ -73,10 +73,21 @@ pattern: an explicit specifier in `project.dependencies` (e.g.
 entry. Development resolves against the workspace source; built wheels carry
 the specifier.
 
-Floors are maintained by hand. Raise a floor only when your package needs
-something from the newer dependency version; floors carry released versions
-only, never a `.postN` suffix. Major bumps are the exception, they must
-cascade (see [Guardrails](#guardrails)).
+A floor names a release version, never a `.postN` suffix. At release time
+`scripts/infer_versions.py --apply` raises every floor the version cascade
+implies: a package that depends on a bumped package gets a floor at the
+dependency's new version, whether or not its own code changed, so that upgrading
+the dependent also delivers the dependency's fix
+([OvertureMaps/schema-wg#441](https://github.com/OvertureMaps/schema-wg/issues/441)).
+A floor raised for any other reason, such as a change that needs something from a
+newer dependency version, is edited by hand.
+
+To keep a floor lower than `--apply` writes it, set it back in a commit after the
+one holding the `--apply` output and its trailer (see
+[Cut a release](#cut-a-release)); a later `--apply` then leaves it alone. Without
+that trailer in the branch's history, the next `--apply` raises it again. A floor
+on a dependency that takes a major bump cannot stay lower (see
+[Guardrails](#guardrails)).
 
 ### Tag scheme
 
