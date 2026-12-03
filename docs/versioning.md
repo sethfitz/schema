@@ -206,9 +206,11 @@ changes that package, whether or not it bumps the version.
    ```
 
    `--apply` writes the version the table infers for each bumped package and the
-   floors the cascade raises. It never lowers a version or a floor, so one raised
-   by hand stays, and every dependent takes a bump at least the size of the step
-   from the last release to it.
+   floors the cascade raises. A version or floor raised by hand stays, and every
+   dependent of a raised version takes a bump at least the size of the step from
+   the last release to it. Commit a hand raise before running `--apply`, so it
+   stays out of the commit below. The one line `--apply` lowers is a floor on a
+   version a hand edit reset.
 
    `--apply` also leaves alone a version or floor line that a hand edit reset
    after an automated commit set it, and the table's `Overrides` column names
@@ -223,7 +225,8 @@ changes that package, whether or not it bumps the version.
      `commit-msg` hook that appends its own paragraph, such as a sign-off added
      after a blank line, pushes the trailer out, and the commit no longer counts.
      `--signoff` adds to the same paragraph. When the `git log` command above
-     prints nothing, amend the message until it prints the trailer.
+     prints nothing, run `git commit --amend --no-verify`, which skips the hook,
+     and make the trailer part of the last paragraph.
 
    History is read since the merge-base with `--base` (default: the nearer of
    `origin/main` and `origin/vnext`, or `origin/$GITHUB_BASE_REF`). The base ref
@@ -280,8 +283,9 @@ read them next to the version bumps. A build consumes fragments, so a change tha
 lands on `main` afterward is handled by rebuilding, never by running the build
 again on top. Keep the build in the last commit of the branch,
 `chore(release): draft <version> changelogs`, so it can be dropped and redone.
-Hand edits go under it: after one, drop the drafted commit, commit the edit and
-rebuild, or the next drop takes the edit with it.
+Hand edits go under it: after one, drop the drafted commit, commit the edit with
+the `uv.lock` that `uv lock` rewrites, and rebuild. An edit left on top is what
+the next drop removes.
 
 1. Record the branch tip (`OLD`), drop the drafted commit and rebase onto the new
    `main`. Consumed fragments come back to `changelog.d/`, next to the ones `main`
@@ -317,9 +321,8 @@ rebuild, or the next drop takes the edit with it.
 
 4. A change that needs this release, such as a raised workspace floor, lands as a PR
    stacked on this branch. It adds fragments, and a version bump for a package this
-   branch does not yet bump, but builds nothing: `make changelog` refuses to build at
-   a version the changelog already has. After each rebuild of this branch, move it
-   onto the new tip:
+   branch does not yet bump, but builds nothing, because the build belongs to this
+   branch. After each rebuild of this branch, move it onto the new tip:
 
    ```bash
    git rebase --onto <release-branch> OLD <stacked-branch>

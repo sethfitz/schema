@@ -25,8 +25,9 @@ the ref, so printing it does not depend on the checkout:
 `--ref` must then name the commit `HEAD` does. It writes each bumped package's
 version and each floor the cascade raises. A floor is the dependency's version as
 written, so one raised by hand past the table's version sets its dependents'
-floors. It never lowers a version or a floor, so one raised by hand on a release
-branch stays. Run `uv lock` afterward.
+floors. A version or floor raised by hand on a release branch stays: the one line
+`--apply` lowers is a floor on a version a hand edit reset (below). Run `uv lock`
+afterward.
 
 `--apply` also leaves alone a line a hand edit reset. For each version or floor line
 it would write, it reads the branch's first-parent history since the merge-base with
