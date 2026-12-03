@@ -264,7 +264,7 @@ again on top. Keep the build in the last commit of the branch,
 
 2. Reconcile the version table. For each package, compare
    `git log <package>-v<last-released>..origin/main -- packages/<package>` with its
-   fragments. `uv run --script scripts/infer_versions.py --ref origin/main --apply`
+   fragments. `uv run --script scripts/infer_versions.py --apply`
    writes the bump the fragments imply for each package, then run `uv lock`. It
    also cascades each bump to every dependent,
    transitively, at the highest class among a package's dependencies and its own

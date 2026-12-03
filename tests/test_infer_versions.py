@@ -336,6 +336,22 @@ def test_apply_writes_each_version_and_floor(workspace: Workspace) -> None:
     assert 'version = "2.0.0"' in _manifest(root, "overture-schema-system")
 
 
+def test_apply_refuses_a_ref_other_than_head(workspace: Workspace) -> None:
+    """Writing another commit's table into this checkout ignores what the checkout has."""
+    root = workspace(["overture-schema-common/changelog.d/1.feature.md"])
+    _git(root, "commit", "-q", "--allow-empty", "-m", "chore: a later commit")
+    with pytest.raises(SystemExit, match="HEAD"):
+        iv.main(["--apply", "--ref", "HEAD~1"])
+    assert 'version = "2.0.0"' in _manifest(root, "overture-schema-common")
+
+
+def test_apply_accepts_another_name_for_head(workspace: Workspace) -> None:
+    root = workspace(["overture-schema-common/changelog.d/1.feature.md"])
+    _git(root, "branch", "same")
+    assert iv.main(["--apply", "--ref", "same"]) == 0
+    assert 'version = "2.1.0"' in _manifest(root, "overture-schema-common")
+
+
 def test_without_apply_the_working_tree_is_untouched(workspace: Workspace) -> None:
     root = workspace(["overture-schema-common/changelog.d/1.feature.md"])
     iv.main([])

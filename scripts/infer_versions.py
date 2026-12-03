@@ -15,16 +15,17 @@ infer the bump the highest-ranked fragment type calls for:
     feature  -> minor
     bugfix, docs, misc -> patch
 
-A package with no fragments is not bumped. Everything is read from git objects
-at the ref, so the checkout's working tree and branch do not matter:
+A package with no fragments is not bumped. The table is read from git objects at
+the ref, so printing it does not depend on the checkout:
 
     uv run --script scripts/infer_versions.py [--ref REF] [--apply]
 
-`--apply` also writes the table into the working tree's `pyproject.toml` files:
-each bumped package's version and each floor the cascade raises. A floor is the
-dependency's version as written, so one raised by hand past the table's version
-sets its dependents' floors. It never lowers a version or a floor, so one raised
-by hand on a release branch stays. Run `uv lock` afterward.
+`--apply` also writes the table into the working tree's `pyproject.toml` files, so
+`--ref` must then name the commit `HEAD` does. It writes each bumped package's
+version and each floor the cascade raises. A floor is the dependency's version as
+written, so one raised by hand past the table's version sets its dependents'
+floors. It never lowers a version or a floor, so one raised by hand on a release
+branch stays. Run `uv lock` afterward.
 
 `--apply` also leaves alone a line a hand edit reset. For each version or floor line
 it would write, it reads the branch's first-parent history since the merge-base with
@@ -152,6 +153,10 @@ def _git(*args: str) -> str:
     return subprocess.run(
         ["git", *args], check=True, capture_output=True, text=True
     ).stdout
+
+
+def _commit_id(rev: str) -> str:
+    return _git("rev-parse", "--verify", f"{rev}^{{commit}}").strip()
 
 
 def parse_fragment(path: str) -> tuple[str, str] | None:
@@ -403,7 +408,7 @@ def _deepen_until(
     """
     depth = _FIRST_DEEPENING
     while _is_shallow() and not ready():
-        wants = [_git("rev-parse", f"{ref}^{{commit}}").strip()]
+        wants = [_commit_id(ref)]
         if base and base.startswith("origin/"):
             branch = base.removeprefix("origin/")
             wants.append(f"+refs/heads/{branch}:refs/remotes/{base}")
@@ -817,6 +822,11 @@ def main(argv: list[str] | None = None) -> int:
         help="write the versions and floors into the working tree's pyproject.toml files",
     )
     args = parser.parse_args(argv)
+    if args.apply and _commit_id(args.ref) != _commit_id("HEAD"):
+        raise SystemExit(
+            f"infer_versions: --apply writes into this checkout, so --ref {args.ref} "
+            "must be the commit HEAD is; check it out, or drop --ref"
+        )
     base = args.base or infer_base(args.ref)
     if base is None and (os.environ.get("GITHUB_ACTIONS") or _is_shallow()):
         raise _history_error("no base ref (origin/main, origin/vnext) to read")
