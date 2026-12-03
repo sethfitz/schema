@@ -82,6 +82,9 @@ def _isolate_git(monkeypatch: pytest.MonkeyPatch) -> None:
     # itself must not read the runner's.
     monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.delenv("GITHUB_BASE_REF", raising=False)
+    # A developer's hooks, signing or templates must not shape the test repos.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
 
 
 # The workspace's shape: system <- common <- themes, cli <- umbrella, and
