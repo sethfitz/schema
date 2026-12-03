@@ -130,10 +130,11 @@ update-baselines:
 # its own pyproject.toml, which is the version scripts/infer_versions.py
 # inferred and the bump commit set. PACKAGE=<dir under packages/> restricts
 # the build to that package. towncrier takes the version from the command line
-# (the shared config has none), and consumes the fragments, so run it once per
-# package per release; a second run writes a second section. DATE defaults to
-# today. Each fragment's paragraphs are joined onto one line first, so a
-# wrapped fragment and an unwrapped one render alike in the release notes.
+# (the shared config has none) and consumes the fragments, so a package whose
+# CHANGELOG.md already has a section for its version is refused: a build would
+# add a second one. DATE defaults to today. Each fragment's paragraphs are
+# joined onto one line first, so a wrapped fragment and an unwrapped one render
+# alike in the release notes.
 changelog:
 	@found=; \
 	for d in packages/$(if $(PACKAGE),$(PACKAGE),*)/; do \
@@ -142,6 +143,10 @@ changelog:
 		test -n "$$v" || { echo "ERROR: no version in $$d/pyproject.toml" >&2; exit 1; }; \
 		[ -n "$$(ls -A "$$d/changelog.d" 2>/dev/null | grep -vFx README.md)" ] || continue; \
 		found=1; \
+		if grep -qs "^## \[$$v\]" "$$d/CHANGELOG.md"; then \
+			echo "ERROR: $$d/CHANGELOG.md already has a ## [$$v] section; run 'uv run --script scripts/infer_versions.py --apply' first, or raise the version in $$d/pyproject.toml" >&2; \
+			exit 1; \
+		fi; \
 		uv run python scripts/unwrap_fragments.py "$$d/changelog.d" || exit 1; \
 		uv run towncrier build --config pyproject.toml --dir "$$d" --version "$$v" --yes $(if $(DATE),--date $(DATE)) || exit 1; \
 	done; \

@@ -212,7 +212,9 @@ changes that package, whether or not it bumps the version.
    [config file](https://towncrier.readthedocs.io/en/stable/configuration.html)
    (`version` or `package` key), and our config is the shared root
    `pyproject.toml`, which deliberately has neither so one number can't stamp
-   every package. `DATE` stamps the sections with a day other than today.
+   every package. `DATE` stamps the sections with a day other than today. The
+   target fails on a package whose `CHANGELOG.md` already has a section for its
+   version.
 
    Patch and minor bumps target `main`; major bumps go via `vnext` and reach
    `main` through a release merge.
@@ -284,8 +286,9 @@ again on top. Keep the build in the last commit of the branch,
 
 4. A change that needs this release, such as a raised workspace floor, lands as a PR
    stacked on this branch. It adds fragments, and a version bump for a package this
-   branch does not yet bump, but builds nothing: a second build at `<version>` writes
-   a second section. After each rebuild of this branch, move it onto the new tip:
+   branch does not yet bump, but builds nothing: `make changelog` refuses to build at
+   a version the changelog already has. After each rebuild of this branch, move it
+   onto the new tip:
 
    ```bash
    git rebase --onto <release-branch> OLD <stacked-branch>
