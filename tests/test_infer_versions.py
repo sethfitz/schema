@@ -393,6 +393,15 @@ def test_apply_writes_each_version_and_floor(workspace: Workspace) -> None:
     assert 'version = "2.0.0"' in _manifest(root, "overture-schema-system")
 
 
+@pytest.mark.parametrize("argv", [[], ["--apply"]], ids=["print", "apply"])
+def test_a_ref_that_is_not_a_commit_is_an_error(
+    workspace: Workspace, argv: list[str]
+) -> None:
+    workspace([], _INDEPENDENT)
+    with pytest.raises(SystemExit, match="--ref nope is not a commit"):
+        iv.main(["--ref", "nope", *argv])
+
+
 def test_apply_refuses_a_ref_other_than_head(workspace: Workspace) -> None:
     """Writing another commit's table into this checkout ignores what the checkout has."""
     root = workspace(["overture-schema-common/changelog.d/1.feature.md"])

@@ -876,6 +876,8 @@ def main(argv: list[str] | None = None) -> int:
         help="write the versions and floors into the working tree's pyproject.toml files",
     )
     args = parser.parse_args(argv)
+    if not _rev_exists(args.ref):
+        raise SystemExit(f"infer_versions: --ref {args.ref} is not a commit")
     if args.apply and _commit_id(args.ref) != _commit_id("HEAD"):
         raise SystemExit(
             f"infer_versions: --apply writes into this checkout, so --ref {args.ref} "
