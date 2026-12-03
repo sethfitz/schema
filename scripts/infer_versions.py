@@ -15,8 +15,9 @@ infer the bump the highest-ranked fragment type calls for:
     feature  -> minor
     bugfix, docs, misc -> patch
 
-A package with no fragments is not bumped, and any other file in a `changelog.d/`,
-`README.md` and dotfiles aside, is an error. The table is read from git objects at
+A package with no fragments is bumped only by the cascade or a version raised by
+hand, both below. Any other file in a `changelog.d/`, `README.md` and dotfiles
+aside, is an error. The table is read from git objects at
 the ref, so printing it does not depend on the checkout:
 
     uv run --script scripts/infer_versions.py [--ref REF] [--apply]
@@ -53,7 +54,8 @@ running in GitHub Actions with no base ref to infer.
 
 A version raised by hand past the inferred one is the package's version, and the
 step to it from the last tag is the package's bump when that is the larger. Under
-`--apply` it is read from the working tree, so it need not be committed first.
+`--apply` it is read from the working tree, so it counts before it is committed.
+Commit it apart from the `--apply` output.
 
 A bump cascades to every dependent, transitively (OvertureMaps/schema-wg#441): a
 package that depends on a bumped package takes a bump of at least the same size, and
@@ -118,8 +120,8 @@ class PackageVersion:
         largest of what the fragments and dependencies call for and the step from
         the last tag to `version`.
     version : str | None
-        The version `--apply` leaves: the inferred one, a higher one set by hand at
-        the ref, or the one a hand edit kept; None when there is nothing to release.
+        The version `--apply` leaves: the inferred one, a higher one set by hand,
+        or the one a hand edit kept; None when there is nothing to release.
     fragments : dict[str, list[str]]
         Fragment names grouped by towncrier type.
     floors : list[str]

@@ -86,8 +86,8 @@ To keep a floor lower than `--apply` writes it, set it back in a commit after th
 one holding the `--apply` output and its trailer (see
 [Cut a release](#cut-a-release)); a later `--apply` then leaves it alone. Without
 that trailer in the branch's history, the next `--apply` raises it again. A floor
-on a dependency that takes a major bump cannot stay lower (see
-[Guardrails](#guardrails)).
+on a dependency that takes a major bump cannot stay lower: `--apply` leaves it,
+and the version check fails (see [Guardrails](#guardrails)).
 
 ### Tag scheme
 
@@ -284,8 +284,8 @@ lands on `main` afterward is handled by rebuilding, never by running the build
 again on top. Keep the build in the last commit of the branch,
 `chore(release): draft <version> changelogs`, so it can be dropped and redone.
 Hand edits go under it: after one, drop the drafted commit, commit the edit with
-the `uv.lock` that `uv lock` rewrites, and rebuild. An edit left on top is what
-the next drop removes.
+the `uv.lock` that `uv lock` rewrites, then apply and rebuild as in steps 2 and 3
+below. An edit left on top is what the next drop removes.
 
 1. Record the branch tip (`OLD`), drop the drafted commit and rebase onto the new
    `main`. Consumed fragments come back to `changelog.d/`, next to the ones `main`
