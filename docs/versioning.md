@@ -178,13 +178,20 @@ changes that package, whether or not it bumps the version.
 
 ### Cut a release
 
-1. Write the bumps into each released package's `pyproject.toml`, then fold the
-   fragments of every package into its `CHANGELOG.md` from the repo root:
+1. On a release branch, write the bumps into each released package's
+   `pyproject.toml` and commit them on their own, then fold the fragments of every
+   package into its `CHANGELOG.md`, from the repo root:
 
    ```bash
    uv run --script scripts/infer_versions.py --apply
    uv lock
+   git add packages/*/pyproject.toml uv.lock
+   git commit --signoff --trailer 'Versions-Inferred-By: scripts/infer_versions.py' \
+     -m 'chore(release): apply inferred versions'
+   git log -1 --format='%(trailers:key=Versions-Inferred-By)'  # prints the trailer
    make changelog [PACKAGE=<package>] [DATE=<yyyy-mm-dd>]
+   git add -A packages
+   git commit --signoff -m 'chore(release): draft <version> changelogs'
    ```
 
    `--apply` writes the version the table infers for each bumped package and the
@@ -196,12 +203,22 @@ changes that package, whether or not it bumps the version.
    after an automated commit set it, and the table's `Overrides` column names
    it; the table shows the kept version and its dependents' floors follow it.
    Automated commits are the ones with the trailer
-   `Versions-Inferred-By: scripts/infer_versions.py`; history is read since
-   the merge-base with `--base` (default: the nearer of `origin/main` and
-   `origin/vnext`, or `origin/$GITHUB_BASE_REF`). The base
-   ref and the history since the merge-base must be readable. A shallow clone
-   is deepened from `origin` until they are; `--apply` exits with an error
-   when it cannot be, and on a missing base in a complete clone.
+   `Versions-Inferred-By: scripts/infer_versions.py`:
+
+   - Commit the `--apply` output with the trailer and nothing else in the commit,
+     since an edit made inside it counts as inferred. Make a hand edit in a later
+     commit without the trailer, and keep the two apart when rewriting history.
+   - Git reads a trailer only from the last paragraph of a message. A
+     `commit-msg` hook that appends its own paragraph, such as a sign-off added
+     after a blank line, pushes the trailer out, and the commit no longer counts.
+     `--signoff` adds to the same paragraph. When the `git log` command above
+     prints nothing, amend the message until it prints the trailer.
+
+   History is read since the merge-base with `--base` (default: the nearer of
+   `origin/main` and `origin/vnext`, or `origin/$GITHUB_BASE_REF`). The base ref
+   and the history since the merge-base must be readable. A shallow clone is
+   deepened from `origin` until they are; `--apply` exits with an error when it
+   cannot be, and on a missing base in a complete clone.
 
    The target runs `uv run towncrier build --config pyproject.toml --dir
    packages/<package> --version <version> --yes` for each package with
@@ -252,6 +269,8 @@ read them next to the version bumps. A build consumes fragments, so a change tha
 lands on `main` afterward is handled by rebuilding, never by running the build
 again on top. Keep the build in the last commit of the branch,
 `chore(release): draft <version> changelogs`, so it can be dropped and redone.
+Hand edits go under it: after one, drop the drafted commit, commit the edit and
+rebuild, or the next drop takes the edit with it.
 
 1. Record the branch tip (`OLD`), drop the drafted commit and rebase onto the new
    `main`. Consumed fragments come back to `changelog.d/`, next to the ones `main`
@@ -267,11 +286,12 @@ again on top. Keep the build in the last commit of the branch,
 
 2. Reconcile the version table. For each package, compare
    `git log <package>-v<last-released>..origin/main -- packages/<package>` with its
-   fragments. `uv run --script scripts/infer_versions.py --apply`
-   writes the bump the fragments imply for each package, then run `uv lock`. It
-   also cascades each bump to every dependent,
-   transitively, at the highest class among a package's dependencies, its own
-   fragments and a version raised by hand, and writes the floors each package raises in its `pyproject.toml`.
+   fragments. `uv run --script scripts/infer_versions.py --apply` writes the bump
+   the fragments imply for each package; run `uv lock`, and commit what changed
+   with the trailer, as in [Cut a release](#cut-a-release). `--apply` also
+   cascades each bump to every dependent, transitively, at the highest class among
+   a package's dependencies, its own fragments and a version raised by hand, and
+   writes the floors each package raises in its `pyproject.toml`.
    `overture-schema-pyspark` follows `overture-schema` although it does not
    declare it, because its wheel bundles code generated from the umbrella's
    models; it has no floor to raise. Floors raised for any other reason are not
@@ -295,7 +315,7 @@ again on top. Keep the build in the last commit of the branch,
    ```
 
    Once it merges into this branch, its fragments sit after the drafted commit. Drop
-   that commit, then rebuild as in step 3:
+   that commit, then apply and rebuild as in steps 2 and 3:
 
    ```bash
    git rebase --onto <drafted-commit>~1 <drafted-commit>

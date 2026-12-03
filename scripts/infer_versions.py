@@ -36,12 +36,12 @@ scripts/infer_versions.py` set the line and a later commit without it set the li
 another value, the line is a hand override: `--apply` does not write it and the
 table's `Overrides` column names it. The table shows the kept version, and a
 dependent's floor on an overridden version is set to the kept version, so the floors
-stay satisfiable. The release workflow commits its `--apply` output with that trailer.
-Recognising automated commits by trailer means a hand edit equal to a computed value
-is not an override, and with no trailer in the history (a first or local run) every
-line is written. A line the write's pattern does not match is never an override. The
-base chosen is printed to stderr. The history between the base and the branch must be
-readable. A shallow clone is completed from `origin`: the base branch is fetched if
+stay satisfiable. Whoever commits `--apply` output adds that trailer
+(`docs/versioning.md`, "Cut a release"). Recognising automated commits by trailer
+means a hand edit equal to a computed value is not an override, and with no trailer
+in the history (a first or local run) every line is written. A line the write's
+pattern does not match is never an override. The base chosen is printed to stderr.
+The history between the base and the branch must be readable. A shallow clone is completed from `origin`: the base branch is fetched if
 absent, then history is deepened until the merge-base is reachable and no commit in
 the range is cut off. A shallow clone that cannot be (no `origin`, a branch it does
 not have, no base ref to infer) exits with an error, because truncated history reads
