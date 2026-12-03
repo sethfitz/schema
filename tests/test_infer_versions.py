@@ -273,6 +273,21 @@ def test_a_dependent_keeps_its_own_class_above_a_hand_raised_dependency(
     assert rows["overture-schema-cli"].bump == "patch"
 
 
+@pytest.mark.parametrize("name", ["758.feature.1.md", "12.chore.md", "13.misc.txt"])
+def test_a_file_that_is_not_a_fragment_is_an_error(
+    workspace: Workspace, name: str
+) -> None:
+    """Skipping it would leave its package without the bump it asks for."""
+    workspace([f"alpha/changelog.d/{name}"], _INDEPENDENT)
+    with pytest.raises(SystemExit, match=f"alpha/changelog.d/{name}"):
+        iv.collect("HEAD")
+
+
+def test_readme_and_dotfiles_are_not_fragments(workspace: Workspace) -> None:
+    workspace(["alpha/changelog.d/.gitkeep"], _INDEPENDENT)
+    assert {r.bump for r in _collect().values()} == {None}
+
+
 def test_a_bumped_dependency_cascades_to_every_dependent(workspace: Workspace) -> None:
     workspace(["overture-schema-common/changelog.d/1.feature.md"])
     rows = _collect()
@@ -624,11 +639,46 @@ def test_a_floor_listed_twice_is_one_line_for_detection_and_write(
 def test_a_reformatted_line_is_not_an_override(
     release: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A line the write's pattern no longer matches is one it could not touch anyway."""
+    """A line the write's pattern no longer matches is one it cannot read."""
     _apply_and_commit(release)
     _edit(release, _THEME, _BASE_FLOOR, '"overture-schema-common >= 2.0.1"')
     _commit(release, "style: space the specifier")
-    assert "Overrides" not in _apply(capsys)
+    assert not [r for r in iv.collect("HEAD", "base") if r.overrides]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        pytest.param(
+            _OLD_FLOOR,
+            '"overture-schema-common >= 2.0.0"',
+            "overture-schema-theme-base.*overture-schema-common",
+            id="spaced-floor",
+        ),
+        pytest.param(
+            _OLD_FLOOR,
+            '"overture-schema-common"',
+            "overture-schema-theme-base.*overture-schema-common",
+            id="no-floor",
+        ),
+        pytest.param(
+            'version = "2.0.0"',
+            "version = '2.0.0'",
+            "overture-schema-theme-base.*version",
+            id="version",
+        ),
+    ],
+)
+def test_apply_fails_on_a_line_it_cannot_write(
+    release: Path, old: str, new: str, message: str
+) -> None:
+    """Skipping it would leave the table claiming a write that did not happen."""
+    _edit(release, _THEME, old, new)
+    _commit(release, "style: another form")
+    with pytest.raises(SystemExit, match=message):
+        _apply()
+    # Nothing is written, the packages ahead of the failing one included.
+    assert 'version = "2.0.0"' in _manifest(release, "overture-schema-common")
 
 
 def test_the_base_is_the_nearest_of_main_and_vnext(release: Path) -> None:

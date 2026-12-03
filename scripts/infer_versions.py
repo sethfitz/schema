@@ -15,7 +15,8 @@ infer the bump the highest-ranked fragment type calls for:
     feature  -> minor
     bugfix, docs, misc -> patch
 
-A package with no fragments is not bumped. The table is read from git objects at
+A package with no fragments is not bumped, and any other file in a `changelog.d/`,
+`README.md` and dotfiles aside, is an error. The table is read from git objects at
 the ref, so printing it does not depend on the checkout:
 
     uv run --script scripts/infer_versions.py [--ref REF] [--apply]
@@ -40,7 +41,8 @@ stay satisfiable. Whoever commits `--apply` output adds that trailer
 (`docs/versioning.md`, "Cut a release"). Recognising automated commits by trailer
 means a hand edit equal to a computed value is not an override, and with no trailer
 in the history (a first or local run) every line is written. A line the write's
-pattern does not match is never an override. The base chosen is printed to stderr.
+pattern does not match is never an override: `--apply` exits with an error on a line
+it has to write and cannot match, before writing any file. The base chosen is printed to stderr.
 The history between the base and the branch must be readable. A shallow clone is completed from `origin`: the base branch is fetched if
 absent, then history is deepened until the merge-base is reachable and no commit in
 the range is cut off. A shallow clone that cannot be (no `origin`, a branch it does
@@ -186,6 +188,26 @@ def parse_fragment(path: str) -> tuple[str, str] | None:
     return parts[0], parts[1]
 
 
+def _collect_fragments(prefix: str, paths: list[str]) -> dict[str, list[str]]:
+    """Group the fragments under `prefix` by type; exit on a file that is not one."""
+    fragments: dict[str, list[str]] = {}
+    for path in paths:
+        if not path.startswith(prefix):
+            continue
+        name = path.removeprefix(prefix)
+        if name == "README.md" or name.startswith("."):
+            continue
+        parsed = parse_fragment(path)
+        if parsed is None:
+            types = ", ".join(_BUMP_BY_TYPE)
+            raise SystemExit(
+                f"infer_versions: {path} is not a fragment; name it "
+                f"<name>.<type>.md, with <type> one of {types}"
+            )
+        fragments.setdefault(parsed[1], []).append(parsed[0])
+    return fragments
+
+
 def infer_bump(types: list[str]) -> str | None:
     """Return the largest bump the fragment types call for.
 
@@ -279,7 +301,9 @@ def write_versions(rows: list[PackageVersion], root: Path) -> None:
     so a dependency raised by hand past the table's version sets the floor. A
     version or floor the row marks as a hand override is not written, and a
     floor on a dependency whose version is overridden is set to that version
-    even when it lowers the floor, since nothing else satisfies it.
+    even when it lowers the floor, since nothing else satisfies it. A line to
+    write that is not there in the form the write matches is an error, raised
+    before any file is written.
 
     Parameters
     ----------
@@ -288,33 +312,45 @@ def write_versions(rows: list[PackageVersion], root: Path) -> None:
     root : Path
         Repository root holding `packages/`.
     """
+    texts: dict[str, str] = {}
 
-    def manifest(package: str) -> Path:
-        return root / "packages" / package / "pyproject.toml"
+    def read(package: str) -> str:
+        if package not in texts:
+            texts[package] = (root / _manifest_path(package)).read_text()
+        return texts[package]
 
     by_package = {row.package: row for row in rows}
 
     for row in rows:
         if row.version and not row.version_override:
-            path = manifest(row.package)
-            path.write_text(_raise_version(path.read_text(), row.version))
+            text = read(row.package)
+            if not _PROJECT_VERSION.search(text):
+                raise _unwritable(row.package, 'version = "<x.y.z>"')
+            texts[row.package] = _raise_version(text, row.version)
     for row in rows:
-        if not row.floors:
-            continue
-        path = manifest(row.package)
-        text = path.read_text()
         for floor in row.floors:
             dependency, version = floor.split(">=")
             if dependency in row.floor_overrides:
                 continue
-            written = _PROJECT_VERSION.search(manifest(dependency).read_text())
-            text = _raise_floor(
+            text = read(row.package)
+            if not _floor_pattern(dependency).search(text):
+                raise _unwritable(row.package, f'"{dependency}>=<x.y.z>"')
+            written = _PROJECT_VERSION.search(read(dependency))
+            texts[row.package] = _raise_floor(
                 text,
                 dependency,
                 written[1] if written else version,
                 exact=by_package[dependency].version_override,
             )
-        path.write_text(text)
+    for package, text in texts.items():
+        (root / _manifest_path(package)).write_text(text)
+
+
+def _unwritable(package: str, form: str) -> SystemExit:
+    return SystemExit(
+        f"infer_versions: {_manifest_path(package)} has no line --apply can write; "
+        f"it needs {form}. Nothing was written."
+    )
 
 
 def infer_base(ref: str) -> str | None:
@@ -731,12 +767,7 @@ def collect(
     packages = sorted({p.split("/")[1] for p in paths})
     rows = []
     for package in packages:
-        fragments: dict[str, list[str]] = {}
-        prefix = f"packages/{package}/changelog.d/"
-        for path in paths:
-            parsed = path.startswith(prefix) and parse_fragment(path)
-            if parsed:
-                fragments.setdefault(parsed[1], []).append(parsed[0])
+        fragments = _collect_fragments(f"packages/{package}/changelog.d/", paths)
         tag = _last_tag(package, ref)
         bump = infer_bump(list(fragments))
         rows.append(PackageVersion(package, tag, bump, None, fragments))
