@@ -48,6 +48,10 @@ not have, no base ref to infer) exits with an error, because truncated history r
 as no overrides. So does a complete clone with a missing base ref, and so does
 running in GitHub Actions with no base ref to infer.
 
+A version raised by hand past the inferred one is the package's version, and the
+step to it from the last tag is the package's bump when that is the larger. Under
+`--apply` it is read from the working tree, so it need not be committed first.
+
 A bump cascades to every dependent, transitively (OvertureMaps/schema-wg#441): a
 package that depends on a bumped package takes a bump of at least the same size, and
 raises its floor on it; `--apply` writes those floors. Dependencies come from each
@@ -107,7 +111,9 @@ class PackageVersion:
     last_tag : str | None
         Newest `<package>-v<x.y.z>` tag reachable from the ref, or None.
     bump : str | None
-        `major`, `minor`, `patch`, or None when there is nothing to release.
+        `major`, `minor`, `patch`, or None when there is nothing to release: the
+        largest of what the fragments and dependencies call for and the step from
+        the last tag to `version`.
     version : str | None
         The version `--apply` leaves: the inferred one, a higher one set by hand at
         the ref, or the one a hand edit kept; None when there is nothing to release.
@@ -193,8 +199,21 @@ def infer_bump(types: list[str]) -> str | None:
     str | None
         `major`, `minor` or `patch`; None for an empty list.
     """
-    bumps = [_BUMP_BY_TYPE[t] for t in types]
-    return max(bumps, key=_BUMP_RANK.__getitem__, default=None)
+    return _largest(*(_BUMP_BY_TYPE[t] for t in types))
+
+
+def _largest(*bumps: str | None) -> str | None:
+    return max((b for b in bumps if b), key=_BUMP_RANK.__getitem__, default=None)
+
+
+def _bump_between(old: str, new: str) -> str | None:
+    """The bump class of the step from `old` to `new`; None unless `new` is higher."""
+    before, after = _version_key(old), _version_key(new)
+    if after <= before:
+        return None
+    if after[0] > before[0]:
+        return "major"
+    return "minor" if after[1] > before[1] else "patch"
 
 
 def apply_bump(version: str, bump: str) -> str:
@@ -551,21 +570,6 @@ def _floors_of(dependency: str) -> Callable[[str], str | None]:
     return lambda text: ",".join(pattern.findall(text)) or None
 
 
-def _mark_overrides(rows: list[PackageVersion], history: BranchHistory) -> None:
-    """Set each row's override fields from the branch history, in place.
-
-    An overridden version replaces the row's version with the kept one.
-    """
-    for row in rows:
-        path = f"packages/{row.package}/pyproject.toml"
-        if row.version and (kept := history.override(path, _version_of)):
-            row.version_override, row.version = True, kept
-        for floor in row.floors:
-            dependency = floor.split(">=")[0]
-            if history.override(path, _floors_of(dependency)):
-                row.floor_overrides.append(dependency)
-
-
 def _describe(package: str, ref: str) -> str | None:
     result = subprocess.run(
         [
@@ -600,7 +604,7 @@ def _last_tag(package: str, ref: str) -> str | None:
 def _declared_dependencies(package: str, ref: str) -> list[str]:
     """Return the distribution names in `package`'s `project.dependencies`."""
     result = subprocess.run(
-        ["git", "show", f"{ref}:packages/{package}/pyproject.toml"],
+        ["git", "show", f"{ref}:{_manifest_path(package)}"],
         capture_output=True,
         text=True,
     )
@@ -610,11 +614,17 @@ def _declared_dependencies(package: str, ref: str) -> list[str]:
     return [m.group() for r in requirements if (m := _REQUIREMENT_NAME.match(r))]
 
 
-def _cascade(rows: list[PackageVersion], ref: str) -> None:
-    """Raise each row to the largest bump among its dependencies, in place.
+def _cascade(
+    rows: list[PackageVersion],
+    ref: str,
+    history: BranchHistory | None,
+    worktree: Path | None,
+) -> None:
+    """Settle each row's bump, version and floors, dependencies first, in place.
 
-    Rows are visited dependencies first, so a bump reaches every transitive
-    dependent. A dependent's floors are its bumped dependencies declared in its
+    A package takes the largest bump among its dependencies, its fragments and
+    the version it is left at, so a bump reaches every transitive dependent. A
+    dependent's floors are its bumped dependencies declared in its
     `pyproject.toml`; `UNDECLARED_DEPENDENCIES` edges add no floor.
     """
     by_package = {row.package: row for row in rows}
@@ -631,22 +641,73 @@ def _cascade(rows: list[PackageVersion], ref: str) -> None:
     for package in TopologicalSorter(graph).static_order():
         row = by_package[package]
         bumped = [by_package[d] for d in sorted(graph[package]) if by_package[d].bump]
-        row.bump = max(
-            (b for b in (row.bump, *(d.bump for d in bumped)) if b),
-            key=_BUMP_RANK.__getitem__,
-            default=None,
-        )
+        row.bump = _largest(row.bump, *(d.bump for d in bumped))
         row.floors = [
             f"{d.package}>={d.version}"
             for d in bumped
             if d.package in declared[package] and d.version
         ]
-        if row.last_tag and row.bump:
-            current = row.last_tag.removeprefix(f"{package}-v")
-            row.version = apply_bump(current, row.bump)
+        released = _released_version(row)
+        if released and row.bump:
+            row.version = apply_bump(released, row.bump)
+        row.inferred_version = row.version
+        if history:
+            _mark_overrides(row, history)
+        if released:
+            _take_hand_raised_version(row, released, ref, worktree)
 
 
-def collect(ref: str, base: str | None = None) -> list[PackageVersion]:
+def _released_version(row: PackageVersion) -> str | None:
+    return row.last_tag.removeprefix(f"{row.package}-v") if row.last_tag else None
+
+
+def _manifest_path(package: str) -> str:
+    return f"packages/{package}/pyproject.toml"
+
+
+def _mark_overrides(row: PackageVersion, history: BranchHistory) -> None:
+    """Set the row's override fields from the branch history, in place.
+
+    An overridden version replaces the row's version with the kept one.
+    """
+    path = _manifest_path(row.package)
+    if row.version and (kept := history.override(path, _version_of)):
+        row.version_override, row.version = True, kept
+    for floor in row.floors:
+        dependency = floor.split(">=")[0]
+        if history.override(path, _floors_of(dependency)):
+            row.floor_overrides.append(dependency)
+
+
+def _written_version(package: str, ref: str, worktree: Path | None) -> str | None:
+    """The version in the package's `pyproject.toml`: in `worktree`, else at `ref`."""
+    path = _manifest_path(package)
+    if worktree:
+        manifest = worktree / path
+        return _version_of(manifest.read_text()) if manifest.exists() else None
+    result = subprocess.run(
+        ["git", "show", f"{ref}:{path}"], capture_output=True, text=True
+    )
+    return _version_of(result.stdout) if result.returncode == 0 else None
+
+
+def _take_hand_raised_version(
+    row: PackageVersion, released: str, ref: str, worktree: Path | None
+) -> None:
+    """Take a version raised by hand past the inferred one, and its bump, in place.
+
+    `--apply` never lowers a version, so such a version is the one it leaves.
+    """
+    written = _written_version(row.package, ref, worktree)
+    if written and _version_key(written) > _version_key(row.version or released):
+        row.version = written
+    if row.version:
+        row.bump = _largest(row.bump, _bump_between(released, row.version))
+
+
+def collect(
+    ref: str, base: str | None = None, worktree: Path | None = None
+) -> list[PackageVersion]:
     """Build the version table for every package at `ref`.
 
     Parameters
@@ -656,6 +717,9 @@ def collect(ref: str, base: str | None = None) -> list[PackageVersion]:
     base : str | None
         Base ref (`main` or `vnext`). When given, a version or floor line a
         hand edit reset since an automated commit set it is marked on its row.
+    worktree : Path | None
+        Root of a checkout of `ref` that `--apply` writes into. When given, a
+        version raised by hand is read from it, committed or not.
 
     Returns
     -------
@@ -675,62 +739,21 @@ def collect(ref: str, base: str | None = None) -> list[PackageVersion]:
                 fragments.setdefault(parsed[1], []).append(parsed[0])
         tag = _last_tag(package, ref)
         bump = infer_bump(list(fragments))
-        version = None
-        if tag and bump:
-            version = apply_bump(tag.removeprefix(f"{package}-v"), bump)
-        rows.append(PackageVersion(package, tag, bump, version, fragments))
-    _cascade(rows, ref)
-    for row in rows:
-        row.inferred_version = row.version
-    if base:
-        _mark_overrides(rows, BranchHistory(base, ref))
-    _take_hand_raised_versions(rows, ref)
-    _follow_shown_versions(rows)
+        rows.append(PackageVersion(package, tag, bump, None, fragments))
+    _cascade(rows, ref, BranchHistory(base, ref) if base else None, worktree)
     return rows
 
 
-def _take_hand_raised_versions(rows: list[PackageVersion], ref: str) -> None:
-    """Show a version raised by hand at `ref` past the inferred one, in place.
-
-    `--apply` never lowers a version, so such a version is the one it leaves.
-    """
-    for row in rows:
-        if row.version_override or not row.last_tag:
-            continue
-        result = subprocess.run(
-            ["git", "show", f"{ref}:packages/{row.package}/pyproject.toml"],
-            capture_output=True,
-            text=True,
-        )
-        written = _version_of(result.stdout) if result.returncode == 0 else None
-        floor = row.version or row.last_tag.removeprefix(f"{row.package}-v")
-        if written and _version_key(written) > _version_key(floor):
-            row.version = written
-
-
-def _follow_shown_versions(rows: list[PackageVersion]) -> None:
-    """Set each floor to its dependency's shown version, in place.
-
-    `write_versions` sets a floor from the version written into the dependency's
-    `pyproject.toml`, so the table's floors follow a version set by hand too.
-    """
-    shown = {r.package: r.version for r in rows if r.version and r.set_by_hand}
-    for row in rows:
-        row.floors = [
-            f"{d}>={shown.get(d, v)}" for d, v in (f.split(">=") for f in row.floors)
-        ]
-
-
 HAND_FOOTNOTE = (
-    "[^hand]: Set by hand on this branch: `Bump` is what the changelog fragments"
-    " imply. `--apply` keeps a version raised by hand and leaves alone one a hand"
-    " edit reset (named in `Overrides`)."
+    "[^hand]: Set by hand on this branch. `--apply` keeps a version raised by hand,"
+    " and `Bump` and the dependents' bumps are then at least the step to it. It"
+    " leaves alone a version a hand edit reset (named in `Overrides`)."
 )
 
 
 def _version_cell(row: PackageVersion) -> str:
     """Return `<released> → <next>`, the released version alone, or `-` untagged."""
-    released = row.last_tag.removeprefix(f"{row.package}-v") if row.last_tag else None
+    released = _released_version(row)
     mark = "[^hand]" if row.version and row.set_by_hand else ""
     if released and row.version and row.version != released:
         return f"{released} → {row.version}{mark}"
@@ -835,10 +858,11 @@ def main(argv: list[str] | None = None) -> int:
         if base
         else "base: none; no override history read\n"
     )
-    rows = collect(args.ref, base)
+    root = Path(_git("rev-parse", "--show-toplevel").strip()) if args.apply else None
+    rows = collect(args.ref, base, root)
     sys.stdout.write(render(rows))
-    if args.apply:
-        write_versions(rows, Path(_git("rev-parse", "--show-toplevel").strip()))
+    if root:
+        write_versions(rows, root)
     return 0
 
 

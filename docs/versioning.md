@@ -189,7 +189,8 @@ changes that package, whether or not it bumps the version.
 
    `--apply` writes the version the table infers for each bumped package and the
    floors the cascade raises. It never lowers a version or a floor, so one raised
-   by hand stays.
+   by hand stays, and every dependent takes a bump at least the size of the step
+   from the last release to it.
 
    `--apply` also leaves alone a version or floor line that a hand edit reset
    after an automated commit set it, and the table's `Overrides` column names
@@ -267,8 +268,8 @@ again on top. Keep the build in the last commit of the branch,
    fragments. `uv run --script scripts/infer_versions.py --apply`
    writes the bump the fragments imply for each package, then run `uv lock`. It
    also cascades each bump to every dependent,
-   transitively, at the highest class among a package's dependencies and its own
-   fragments, and writes the floors each package raises in its `pyproject.toml`.
+   transitively, at the highest class among a package's dependencies, its own
+   fragments and a version raised by hand, and writes the floors each package raises in its `pyproject.toml`.
    `overture-schema-pyspark` follows `overture-schema` although it does not
    declare it, because its wheel bundles code generated from the umbrella's
    models; it has no floor to raise. Floors raised for any other reason are not

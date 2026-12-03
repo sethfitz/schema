@@ -222,13 +222,55 @@ def test_a_version_raised_by_hand_is_the_version_shown(workspace: Workspace) -> 
     _edit(root, _THEME, 'version = "2.0.0"', 'version = "3.0.0"')
     _commit(root, "build: take the theme to 3.0.0 by hand")
     rows = _collect()
-    assert (rows[_THEME].bump, rows[_THEME].version) == ("patch", "3.0.0")
+    assert (rows[_THEME].bump, rows[_THEME].version) == ("major", "3.0.0")
     assert rows["overture-schema"].floors == [f"{_THEME}>=3.0.0"]
     table = iv.render(list(rows.values()))
-    assert f"| `{_THEME}` | patch | 2.0.0 → 3.0.0[^hand] |" in table
+    assert f"| `{_THEME}` | major | 2.0.0 → 3.0.0[^hand] |" in table
     assert "\n[^hand]: " in table
-    # A version left as inferred carries no footnote mark.
-    assert "| `overture-schema` | patch | 2.0.0 → 2.0.1 |" in table
+    # The dependent's version is the cascade's inference, so it has no footnote mark.
+    assert "| `overture-schema` | major | 2.0.0 → 3.0.0 |" in table
+
+
+@pytest.mark.parametrize(
+    ("fragments", "raised", "bump", "dependent"),
+    [
+        pytest.param(["1.misc"], "3.0.0", "major", "3.0.0", id="to-major"),
+        pytest.param(["1.misc"], "2.1.0", "minor", "2.1.0", id="to-minor"),
+        pytest.param(["1.misc"], "2.0.5", "patch", "2.0.1", id="further-patch"),
+        pytest.param([], "2.1.0", "minor", "2.1.0", id="no-fragments"),
+        pytest.param(["1.breaking"], "2.1.0", "major", "3.0.0", id="below-inferred"),
+    ],
+)
+def test_a_version_raised_by_hand_cascades_its_bump(
+    workspace: Workspace,
+    fragments: list[str],
+    raised: str,
+    bump: str,
+    dependent: str,
+) -> None:
+    """Dependents take the class of the step from the last tag to the raised version."""
+    common = "overture-schema-common"
+    root = workspace([f"{common}/changelog.d/{name}.md" for name in fragments])
+    _edit(root, common, 'version = "2.0.0"', f'version = "{raised}"')
+    _commit(root, "build: raise common by hand")
+    rows = _collect()
+    assert rows[common].bump == bump
+    assert (rows[_THEME].bump, rows[_THEME].version) == (bump, dependent)
+    assert (rows["overture-schema-pyspark"].bump, rows["overture-schema"].bump) == (
+        bump,
+        bump,
+    )
+
+
+def test_a_dependent_keeps_its_own_class_above_a_hand_raised_dependency(
+    workspace: Workspace,
+) -> None:
+    root = workspace(["overture-schema-theme-base/changelog.d/1.feature.md"])
+    _edit(root, "overture-schema-common", 'version = "2.0.0"', 'version = "2.0.1"')
+    _commit(root, "build: raise common by hand")
+    rows = _collect()
+    assert (rows[_THEME].bump, rows[_THEME].version) == ("minor", "2.1.0")
+    assert rows["overture-schema-cli"].bump == "patch"
 
 
 def test_a_bumped_dependency_cascades_to_every_dependent(workspace: Workspace) -> None:
@@ -383,7 +425,10 @@ def test_apply_raises_floors_to_a_hand_set_dependency_version(
     _edit(root, "overture-schema-common", 'version = "2.0.0"', 'version = "2.1.0"')
     iv.main(["--apply"])
     assert 'version = "2.1.0"' in _manifest(root, "overture-schema-common")
-    assert '"overture-schema-common>=2.1.0"' in _manifest(root, "overture-schema-cli")
+    cli = _manifest(root, "overture-schema-cli")
+    assert '"overture-schema-common>=2.1.0"' in cli
+    # Not committed yet, and the cascade takes its class all the same.
+    assert 'version = "2.1.0"' in cli
 
 
 def test_apply_leaves_a_longer_dependency_name_alone(workspace: Workspace) -> None:
@@ -475,6 +520,17 @@ def test_a_version_reset_pulls_its_dependents_floors_down_with_it(
         _table_row(out, "overture-schema-common").split("|")[3].strip()
         == "2.0.0[^hand]"
     )
+
+
+def test_a_version_raised_after_an_automated_bump_cascades(release: Path) -> None:
+    """The raise reads as a hand override, and dependents take its class."""
+    _apply_and_commit(release)
+    _edit(release, "overture-schema-common", 'version = "2.0.1"', 'version = "3.0.0"')
+    _commit(release, "build: take common to 3.0.0")
+    _apply()
+    theme = _manifest(release, _THEME)
+    assert 'version = "3.0.0"' in theme
+    assert '"overture-schema-common>=3.0.0"' in theme
 
 
 def test_a_rerun_without_a_reset_applies_normally(
