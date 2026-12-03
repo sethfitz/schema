@@ -136,18 +136,26 @@ update-baselines:
 # joined onto one line first, so a wrapped fragment and an unwrapped one render
 # alike in the release notes.
 changelog:
-	@found=; \
+	@builds=; refused=; \
 	for d in packages/$(if $(PACKAGE),$(PACKAGE),*)/; do \
+		d=$${d%/}; \
 		test -f "$$d/pyproject.toml" || { echo "ERROR: no package at $$d" >&2; exit 1; }; \
 		v=$$(sed -n 's/^version = "\(.*\)"$$/\1/p' "$$d/pyproject.toml" | head -n 1); \
 		test -n "$$v" || { echo "ERROR: no version in $$d/pyproject.toml" >&2; exit 1; }; \
 		[ -n "$$(ls -A "$$d/changelog.d" 2>/dev/null | grep -vFx README.md)" ] || continue; \
-		found=1; \
 		if grep -qs "^## \[$$v\]" "$$d/CHANGELOG.md"; then \
-			echo "ERROR: $$d/CHANGELOG.md already has a ## [$$v] section; run 'uv run --script scripts/infer_versions.py --apply' first, or raise the version in $$d/pyproject.toml" >&2; \
-			exit 1; \
+			echo "ERROR: $$d/CHANGELOG.md already has a ## [$$v] section" >&2; \
+			refused=1; \
 		fi; \
+		builds="$$builds $$d=$$v"; \
+	done; \
+	if [ -n "$$refused" ]; then \
+		echo "Nothing was built. Run 'uv run --script scripts/infer_versions.py --apply' first, or raise the version in pyproject.toml. While a package is held at a released version, build the others one at a time with PACKAGE=<package>." >&2; \
+		exit 1; \
+	fi; \
+	test -n "$$builds" || { echo "ERROR: no package $(if $(PACKAGE),$(PACKAGE) ,)has changelog fragments" >&2; exit 1; }; \
+	for build in $$builds; do \
+		d=$${build%=*}; v=$${build#*=}; \
 		uv run python scripts/unwrap_fragments.py "$$d/changelog.d" || exit 1; \
 		uv run towncrier build --config pyproject.toml --dir "$$d" --version "$$v" --yes $(if $(DATE),--date $(DATE)) || exit 1; \
-	done; \
-	test -n "$$found" || { echo "ERROR: no package $(if $(PACKAGE),$(PACKAGE) ,)has changelog fragments" >&2; exit 1; }
+	done
