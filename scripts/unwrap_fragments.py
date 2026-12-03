@@ -75,7 +75,7 @@ def unwrap(text: str) -> str:
             if _ends_in_hard_break(joined[-1]):
                 joined.append(line)
             else:
-                joined[-1] = f"{joined[-1].rstrip()} {line.strip()}"
+                joined[-1] = f"{joined[-1].rstrip()} {line.lstrip()}"
         lines[start:end] = joined
     return "\n".join(lines)
 

@@ -65,6 +65,16 @@ def _md(text: str) -> str:
             "A line ending in a hard break\\\nstays broken.\n",
             id="backslash-hard-break",
         ),
+        pytest.param(
+            "Line one\nline two  \nline three\n",
+            "Line one line two  \nline three\n",
+            id="two-space-break-on-a-middle-line",
+        ),
+        pytest.param(
+            "- item one\n  item two  \n  item three\n",
+            "- item one item two  \n  item three\n",
+            id="two-space-break-in-a-list-item",
+        ),
     ],
 )
 def test_unwrap(source: str, expected: str) -> None:
